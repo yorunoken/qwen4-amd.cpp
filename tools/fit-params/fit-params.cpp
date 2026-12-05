@@ -6,6 +6,7 @@
 #include "log.h"
 
 #include <cinttypes>
+#include <cstdlib>
 
 #if defined(_MSC_VER)
 #pragma warning(disable: 4244 4267) // possible loss of data
@@ -28,6 +29,11 @@ int llama_fit_params(int argc, char ** argv) {
 
     auto mparams = common_model_params_to_llama(params);
     auto cparams = common_context_params_to_llama(params);
+
+    // match a server reserve, which needs one output per sequence
+    if (const char * e = getenv("LLAMA_FIT_N_OUTPUTS")) {
+        cparams.n_outputs_max = cparams.n_outputs_max_per_seq = (uint32_t) atoi(e);
+    }
 
     if (!params.fit_params_print) {
         const common_params_fit_status status = common_fit_params(params.model.get_paths(), &mparams, &cparams,
