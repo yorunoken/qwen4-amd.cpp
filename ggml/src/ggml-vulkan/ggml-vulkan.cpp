@@ -18328,6 +18328,11 @@ void ggml_vk_graph_optimize(ggml_backend_t backend, struct ggml_cgraph * graph, 
                 match_pattern(hc_post_gate_no_scale_in_pattern, j)) {
                 continue;
             }
+            // the score and selection of a sparse attention query chunk are large: pulling the next chunk forward
+            // keeps two of them allocated at once
+            if (graph->nodes[j]->op == GGML_OP_LIGHTNING_INDEXER || graph->nodes[j]->op == GGML_OP_TOP_K_MASK) {
+                continue;
+            }
             bool ok = true;
             for (int c = first_unused; c < j; ++c) {
                 if (!used[c] &&
