@@ -1,0 +1,144 @@
+#version 450
+
+#extension GL_EXT_control_flow_attributes : require
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+
+#define BINDING_IDX_K 0u
+
+#include "types.glsl"
+#include "fa_types.glsl"
+#define FaTypeV GGML_TYPE_F32
+
+layout(constant_id = 0) const uint FaTypeK = GGML_TYPE_F32;
+layout(constant_id = 1) const uint FaBlockBytesK = 4;
+
+#include "flash_attn_dequant.glsl"
+
+// Converts the operands of lightning_indexer_cm1.comp to f16, padded to whole tiles with zeros.
+// The first workgroups each write a tile of BK keys, the others a tile of BT query rows of one head,
+// twice: scaled by max(w, 0) and, only for a tile with a negative weight, by max(-w, 0).
+#define HEAD_SIZE 128
+#define BT        64
+#define BK        64
+#define WG_SIZE   256
+#define ROW4      (HEAD_SIZE / 4)
+
+layout(local_size_x = WG_SIZE, local_size_y = 1, local_size_z = 1) in;
+
+layout(binding = 0) readonly buffer QBuf { float q[]; };
+layout(binding = 1) readonly buffer KBufF16 { float16_t k_f16[]; };
+layout(binding = 1) readonly buffer KBufF32 { float k_f32[]; };
+layout(binding = 1) readonly buffer KBufBF16 { uint16_t k_bf16[]; };
+layout(binding = 2) readonly buffer WBuf { float weights[]; };
+layout(binding = 3) writeonly buffer KHBuf { f16vec4 kh[]; };
+layout(binding = 4) writeonly buffer QHBuf { f16vec4 qh[]; };
+layout(binding = 5) writeonly buffer NegBuf { uint neg_flags[]; };
+
+layout(push_constant) uniform PushConstants {
+    uint n_kv;
+    uint n_heads;
+    uint n_tokens;
+    uint n_masks;
+    uint q_nb1;
+    uint q_nb2;
+    uint q_nb3;
+    uint k_nb2;
+    uint k_nb3;
+    uint w_nb1;
+    uint w_nb3;
+    uint m_nb1;
+    uint m_nb3;
+    uint d_nb1;
+    uint d_nb3;
+};
+
+shared uint neg_sh;
+
+void main() {
+    const uint tid = gl_LocalInvocationID.x;
+    const uint s   = gl_WorkGroupID.z;
+
+    const uint n_streams  = gl_NumWorkGroups.z;
+    const uint n_tiles_kv = (n_kv + BK - 1) / BK;
+    const uint n_tiles_t  = (n_tokens + BT - 1) / BT;
+    const uint n_kv_pad   = n_tiles_kv * BK;
+    const uint n_tok_pad  = n_tiles_t * BT;
+
+    if (fa_type_needs_shmem(FaTypeK)) {
+        init_iq_shmem(gl_WorkGroupSize);
+    }
+
+    if (gl_WorkGroupID.x < n_tiles_kv) {
+        // k strides come in as bytes, so scale them down to the view being indexed
+        const uint k_block_elems = fa_block_elems(FaTypeK);
+        const uint k_elem_bytes = FaBlockBytesK / k_block_elems;
+
+        const uint ik0 = gl_WorkGroupID.x * BK;
+        [[unroll]] for (uint i = tid; i < BK * ROW4; i += WG_SIZE) {
+            const uint r = i / ROW4;
+            const uint c4 = i % ROW4;
+
+            vec4 v = vec4(0.0);
+            if (ik0 + r < n_kv) {
+                const uint k_offset = (ik0 + r) * k_nb2 + s * k_nb3;
+                const uint e = k_offset / k_elem_bytes + c4 * 4;
+
+                if (FaTypeK == GGML_TYPE_F16) {
+                    v = vec4(k_f16[e], k_f16[e + 1], k_f16[e + 2], k_f16[e + 3]);
+                } else if (FaTypeK == GGML_TYPE_F32) {
+                    v = vec4(k_f32[e], k_f32[e + 1], k_f32[e + 2], k_f32[e + 3]);
+                } else if (FaTypeK == GGML_TYPE_BF16) {
+                    v = bf16_to_fp32(uvec4(k_bf16[e], k_bf16[e + 1], k_bf16[e + 2], k_bf16[e + 3]));
+                } else {
+                    v = dequantize4((c4 * 4) / k_block_elems, (c4 * 4) % k_block_elems, k_offset / FaBlockBytesK, BINDING_IDX_K);
+                }
+            }
+
+            kh[(s * n_kv_pad + ik0 + r) * ROW4 + c4] = f16vec4(v);
+        }
+        return;
+    }
+
+    const uint idx  = gl_WorkGroupID.x - n_tiles_kv;
+    const uint h    = idx % n_heads;
+    const uint tile = idx / n_heads;
+    const uint t0   = tile * BT;
+
+    if (tid == 0) {
+        neg_sh = 0;
+    }
+    barrier();
+    if (tid < BT && t0 + tid < n_tokens && weights[h + (t0 + tid) * w_nb1 + s * w_nb3] < 0.0) {
+        atomicOr(neg_sh, 1);
+    }
+    barrier();
+    const bool neg = neg_sh != 0;
+
+    // the negative half follows the positive one
+    const uint q_half = n_streams * n_tok_pad * n_heads * ROW4;
+
+    [[unroll]] for (uint i = tid; i < BT * ROW4; i += WG_SIZE) {
+        const uint r = i / ROW4;
+        const uint c4 = i % ROW4;
+        const uint t = t0 + r;
+
+        float w = 0.0;
+        vec4 v = vec4(0.0);
+        if (t < n_tokens) {
+            w = weights[h + t * w_nb1 + s * w_nb3];
+            const uint q_base = h * q_nb1 + t * q_nb2 + s * q_nb3 + c4 * 4;
+            v = vec4(q[q_base], q[q_base + 1], q[q_base + 2], q[q_base + 3]);
+        }
+
+        const uint o = ((s * n_tok_pad + t) * n_heads + h) * ROW4 + c4;
+        qh[o] = f16vec4(max(w, 0.0) * v);
+        if (neg) {
+            qh[q_half + o] = f16vec4(max(-w, 0.0) * v);
+        }
+    }
+
+    if (tid == 0) {
+        neg_flags[(s * n_heads + h) * n_tiles_t + tile] = neg ? 1 : 0;
+    }
+}

@@ -4,6 +4,14 @@
 //   block_a_load()           — load from global memory into a block_a_prefetch
 //   block_a_to_shmem()       — unpack and write to shared memory
 
+#if defined(DATA_A_IQ3_S) || defined(DATA_A_IQ3_XXS)
+uint32_t iq_signed4(const uint32_t grid, const uint sign) {
+    // Spread the sign nibble into the low bit of each byte. Grid values are nonzero, so negation cannot carry.
+    const uint32_t bits = ((sign & 0xFu) * 0x00204081u) & 0x01010101u;
+    return (grid ^ (bits * 0xFFu)) + bits;
+}
+#endif
+
 #if defined(DATA_A_Q4_0)
 
 struct block_a_prefetch {
@@ -170,6 +178,67 @@ void block_a_to_shmem(block_a_prefetch blk, uint buf_ib, uint ks, uint loadr, bo
 
     if (loadr == 0) {
         buf_a_d[ks * BM + buf_ib] = in_bounds ? float(blk.d) : 0.0f;
+    }
+}
+
+#elif defined(DATA_A_IQ3_XXS)
+
+struct block_a_prefetch {
+    uint32_t grid_idx; // the two grid indices, low bytes
+    uint32_t aux;      // 4 x 7 sign bits, 4-bit scale on top
+    float16_t d;
+};
+
+block_a_prefetch block_a_load(uint ib, uint loadr) {
+    block_a_prefetch blk;
+    const uint ib_k = ib / 8;
+    const uint ib32 = ib % 8;
+    blk.grid_idx = uint32_t(data_a_packed16[ib_k].qs[4 * ib32 + loadr]);
+    blk.aux = pack32(u16vec2(data_a_packed16[ib_k].qs[QUANT_K_IQ3_XXS / 8 + 2 * ib32],
+                             data_a_packed16[ib_k].qs[QUANT_K_IQ3_XXS / 8 + 2 * ib32 + 1]));
+    blk.d = data_a_packed16[ib_k].d;
+    return blk;
+}
+
+void block_a_to_shmem(block_a_prefetch blk, uint buf_ib, uint ks, uint loadr, bool in_bounds) {
+    const uint sign7 = bitfieldExtract(blk.aux, 7 * int(loadr), 7);
+    const uint sign = sign7 | (bitCount(sign7) << 7);
+    buf_a_qs[buf_ib * QPITCH + ks * (BK / 4) + loadr * 2    ] = iq_signed4(iq3xxs_grid[blk.grid_idx & 0xFFu], sign);
+    buf_a_qs[buf_ib * QPITCH + ks * (BK / 4) + loadr * 2 + 1] = iq_signed4(iq3xxs_grid[blk.grid_idx >> 8], sign >> 4);
+
+    if (loadr == 0) {
+        buf_a_d[ks * BM + buf_ib] = in_bounds ? float(blk.d) * 0.5 * (0.5 + float(blk.aux >> 28)) : 0.0f;
+    }
+}
+
+#elif defined(DATA_A_IQ3_S)
+
+struct block_a_prefetch {
+    uint32_t qs;    // the two grid index low bytes | their high bits << 16 | scale << 20 | sign byte << 24
+    float16_t d;
+};
+
+block_a_prefetch block_a_load(uint ib, uint loadr) {
+    block_a_prefetch blk;
+    const uint ib_k = ib / 8;
+    const uint ib32 = ib % 8;
+    const uint qh = (uint32_t(data_a[ib_k].qh[ib32]) >> (2 * loadr)) & 3u;
+    const uint sc = (uint32_t(data_a[ib_k].scales[ib32 / 2]) >> (4 * (ib32 % 2))) & 0xFu;
+    blk.qs = uint32_t(data_a_packed16[ib_k].qs[ib32 * 4 + loadr]) | (qh << 16) | (sc << 20) |
+             (uint32_t(data_a[ib_k].signs[ib32 * 4 + loadr]) << 24);
+    blk.d = data_a[ib_k].d;
+    return blk;
+}
+
+void block_a_to_shmem(block_a_prefetch blk, uint buf_ib, uint ks, uint loadr, bool in_bounds) {
+    const uint sign = blk.qs >> 24;
+    const uint idx0 = (blk.qs & 0xFFu) | ((blk.qs >> 8) & 0x100u);
+    const uint idx1 = ((blk.qs >> 8) & 0xFFu) | ((blk.qs >> 9) & 0x100u);
+    buf_a_qs[buf_ib * QPITCH + ks * (BK / 4) + loadr * 2    ] = iq_signed4(iq3s_grid[idx0], sign);
+    buf_a_qs[buf_ib * QPITCH + ks * (BK / 4) + loadr * 2 + 1] = iq_signed4(iq3s_grid[idx1], sign >> 4);
+
+    if (loadr == 0) {
+        buf_a_d[ks * BM + buf_ib] = in_bounds ? float(blk.d) * float(1 + 2 * ((blk.qs >> 20) & 0xFu)) : 0.0f;
     }
 }
 

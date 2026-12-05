@@ -614,6 +614,23 @@ static constexpr std::initializer_list<std::array<int, 3>> hc_post_gate_edges {
     { 3, 2, 2 }, // hc_post->src[2] == scale (post)
 };
 
+static constexpr std::initializer_list<ggml_op> hc_post_gate_no_scale_in_pattern { GGML_OP_UNARY, GGML_OP_SCALE, GGML_OP_DSV4_HC_POST };
+
+static constexpr std::initializer_list<std::array<int, 3>> hc_post_gate_no_scale_in_edges {
+    { 1, 0, 0 }, // scale->src[0]   == sigmoid
+    { 2, 2, 1 }, // hc_post->src[2] == scale (post)
+};
+
+// hc_post_gate_no_scale_in, then RMS_NORM + MUL of the hc_post result (the norm of the next hc_mix)
+static constexpr std::initializer_list<ggml_op> hc_post_norm_pattern { GGML_OP_UNARY, GGML_OP_SCALE, GGML_OP_DSV4_HC_POST, GGML_OP_RMS_NORM, GGML_OP_MUL };
+
+static constexpr std::initializer_list<std::array<int, 3>> hc_post_norm_edges {
+    { 1, 0, 0 }, // scale->src[0]    == sigmoid
+    { 2, 2, 1 }, // hc_post->src[2]  == scale (post)
+    { 3, 0, 2 }, // rms_norm->src[0] == hc_post
+    { 4, 0, 3 }, // mul->src[0]      == rms_norm
+};
+
 static constexpr std::initializer_list<std::array<int, 3>> topk_moe_early_softmax_norm_edges {
     { 1, 0, 0 }, // reshape->src[0]  == softmax
     { 2, 0, 0 }, // argsort->src[0]  == softmax
@@ -691,6 +708,7 @@ enum rms_norm_mode {
     RMS_NORM_MUL_ROPE,
     RMS_NORM_MUL_ROPE_VIEW_SET_ROWS,
     RMS_NORM_VIEW_SET_ROWS,
+    RMS_NORM_SCALE,
     RMS_NORM_COUNT,
 };
 
@@ -724,6 +742,8 @@ static constexpr std::array<ggml_type, 9> lightning_indexer_k_types = {
 };
 
 class vk_memory_logger;
+
+struct ggml_backend_vk_context;
 
 struct vk_device_struct {
     std::recursive_mutex mutex;
@@ -884,10 +904,12 @@ struct vk_device_struct {
     vk_pipeline pipeline_fa_kv_rows_copy;
     vk_pipeline pipeline_dequant_mul_mat_vec_f32_f32[DMMV_WG_SIZE_COUNT][GGML_TYPE_COUNT][mul_mat_vec_max_cols];
     vk_pipeline pipeline_dequant_mul_mat_vec_f16_f32[DMMV_WG_SIZE_COUNT][GGML_TYPE_COUNT][mul_mat_vec_max_cols];
-    vk_pipeline pipeline_dequant_mul_mat_vec_id_f32[DMMV_WG_SIZE_COUNT][GGML_TYPE_COUNT];
+    vk_pipeline pipeline_dequant_mul_mat_vec_id_f32[DMMV_WG_SIZE_COUNT][GGML_TYPE_COUNT][mul_mat_vec_max_cols];
+    // q6_K rows of one block: a row for each 16-thread group, when the q6_K pipelines above have fewer rows
+    vk_pipeline pipeline_dequant_mul_mat_vec_q6_k_short_f32_f32[mul_mat_vec_max_cols];
 
     vk_pipeline pipeline_dequant_mul_mat_vec_q8_1_f32[DMMV_WG_SIZE_COUNT][GGML_TYPE_COUNT][mul_mat_vec_max_cols];
-    vk_pipeline pipeline_dequant_mul_mat_vec_id_q8_1_f32[DMMV_WG_SIZE_COUNT][GGML_TYPE_COUNT];
+    vk_pipeline pipeline_dequant_mul_mat_vec_id_q8_1_f32[DMMV_WG_SIZE_COUNT][GGML_TYPE_COUNT][mul_mat_vec_max_cols];
 
     vk_pipeline pipeline_mul_mat_vec_p021_f16_f32[p021_max_gqa_ratio];
     vk_pipeline pipeline_mul_mat_vec_nc_f16_f32;
@@ -1019,6 +1041,7 @@ struct vk_device_struct {
     vk_pipeline pipeline_dsv4_hc_pre_gated_f32;
     vk_pipeline pipeline_dsv4_hc_post_f32;
     vk_pipeline pipeline_dsv4_hc_post_nocomb_f32;
+    vk_pipeline pipeline_dsv4_hc_post_norm_f32;
     vk_pipeline pipeline_top_k_mask_f16;
     vk_pipeline pipeline_top_k_mask_f32;
     std::map<vk_solve_tri_pipeline_state, vk_pipeline> pipeline_solve_tri_f32;
@@ -1041,6 +1064,9 @@ struct vk_device_struct {
     vk_pipeline pipeline_rwkv_wkv7_f32;
     vk_pipeline pipeline_gated_linear_attn_f32;
     vk_pipeline pipeline_lightning_indexer_f32[GGML_TYPE_COUNT];
+    vk_pipeline pipeline_lightning_indexer_prep_f32[GGML_TYPE_COUNT];
+    vk_pipeline pipeline_lightning_indexer_cm1;
+    vk_pipeline pipeline_lightning_indexer_decode;
     // [size_idx][kda][replay] where size_idx: 0=d16, 1=d32, 2=d64, 3=d128
     vk_pipeline pipeline_gated_delta_net[4][2][2];
     vk_pipeline pipeline_gated_delta_net_cm[2];
@@ -1094,6 +1120,10 @@ struct vk_device_struct {
     vk_buffer iq_grid_buf;
 
     ggml_backend_buffer_type buffer_type;
+    // host memory that shaders read over PCIe (expert weights placed with -ot ...=Vulkan0_System)
+    ggml_backend_buffer_type buffer_type_system {};
+    ggml_backend_buffer_type_t extra_bufts[2] = {};
+    ggml_backend_vk_context * ec_owner = nullptr; // backend that runs the hot expert cache
 
     bool disable_fusion;
     std::atomic<bool> fusion_stats_enabled {false};
@@ -1135,6 +1165,7 @@ struct vk_buffer_struct {
     vk::Buffer buffer = VK_NULL_HANDLE;
     vk::DeviceMemory device_memory = VK_NULL_HANDLE;
     vk::MemoryPropertyFlags memory_property_flags;
+    uint32_t memory_type_index = UINT32_MAX;
     void * ptr;
     size_t size = 0;
     vk::DeviceAddress bda_addr {};
@@ -1202,6 +1233,10 @@ typedef std::vector<vk_submission> vk_sequence;
 #define MAT_VEC_FUSION_FLAGS_WEIGHT_SCALE 0x10
 #define MAT_VEC_FUSION_FLAGS_WEIGHT_SCALE_VEC 0x20
 #define MAT_VEC_FUSION_FLAGS_WEIGHT_SCALE_2D 0x40
+// a fused SCALE without bias: the result times scale_out
+#define MAT_VEC_FUSION_FLAGS_SCALE_OUT 0x80
+// a fused UNARY SILU before the mat-vec: B goes through SILU as it loads
+#define MAT_VEC_FUSION_FLAGS_SILU_B 0x100
 
 struct vk_staging_memcpy {
     vk_staging_memcpy(void * _dst, const void * _src, size_t _n) : dst(_dst), src(_src), n(_n) {}
@@ -1341,6 +1376,8 @@ class vk_perf_logger {
     uint32_t print_count {};
 };
 
+struct ggml_backend_vk_buffer_context;
+
 struct ggml_backend_vk_context {
     std::string name;
 
@@ -1364,6 +1401,15 @@ struct ggml_backend_vk_context {
 
     uint64_t last_total_flops {UINT64_MAX};
 
+    // GGML_VK_HOST_STATS: host time around single-token graphs, printed every 64 graphs
+    struct {
+        std::chrono::steady_clock::time_point fence_done, entry;
+        bool fence_valid = false;
+        bool first_seen = false;
+        double gap_us = 0, prep_us = 0, first_us = 0, total_us = 0;
+        uint32_t submits = 0, graphs = 0;
+    } host_stats;
+
     // Cache most recent tensor that was converted into prealloc_y, and what pipeline it used to convert.
     vk_pipeline_struct * prealloc_y_last_pipeline_used {};
     const ggml_tensor * prealloc_y_last_tensor_used {};
@@ -1383,6 +1429,64 @@ struct ggml_backend_vk_context {
     vk_context_ref transfer_ctx;
     vk_semaphore transfer_semaphore;
     uint64_t transfer_semaphore_last_submitted {};
+
+    // Big-batch MUL_MAT_ID ops copy system memory weights into a ring of VRAM slots on the transfer queue.
+    vk_semaphore stage_copy_sem {};
+    vk_semaphore stage_use_sem {};
+    std::vector<vk_buffer> stage_slots;
+    std::vector<uint64_t> stage_slot_used;
+    const ggml_tensor * stage_src = nullptr;
+    vk_buffer stage_buf;
+
+    // Hot expert cache: small batches read system memory weights through sparse mirror buffers. The pages of the most
+    // picked experts are bound to VRAM, the other pages to the host memory. The VRAM is a dedicated pool plus memory
+    // that decode leaves idle: the stage slots and the tail of compute buffers.
+    struct {
+        bool failed = false;
+        size_t page_size = 0;
+        uint32_t mem_type_bits = 0;
+        std::vector<vk_buffer> regions;
+        std::vector<int> region_kind;                    // 0: pool, 1: stage slot, 2: compute buffer
+        std::vector<uint8_t> region_full;                // the whole region is in use by graphs
+        std::vector<std::vector<uint8_t>> region_mask;   // compute buffers: pages that graphs use
+        std::vector<std::vector<uint8_t>> region_seen;   // compute buffers: pages that any decode graph used
+        std::vector<uint64_t> decode_uids;               // decode graphs in region_seen, while the masks are region_seen
+        std::vector<std::pair<uint32_t, size_t>> pages;  // page -> region, offset
+        std::vector<uint32_t> free_pages;
+        // one system memory expert weight, read through a mirror of its own
+        struct weight {
+            ggml_backend_vk_buffer_context * bc = nullptr;
+            vk_buffer mirror;
+            size_t base = 0;                // system buffer offset of mirror page 0
+            size_t off = 0;                 // offset of the weight in the mirror
+            std::vector<uint32_t> resident; // mirror page -> page
+            std::vector<float> score;       // decayed pick count of each expert
+        };
+        std::map<const ggml_tensor *, weight> weights;
+        vk_buffer readback;                                                          // routed ids, 64 per slot
+        std::vector<std::pair<const ggml_tensor *, uint32_t>> pending;               // weight, readback slot
+        std::vector<uint32_t> pending_n;
+        std::map<const ggml_tensor *, uint32_t> ids_slot;
+        uint64_t tokens = 0;
+        // refresh while decode graphs run: queued experts, copies on the copy queue, pages unbound while a graph runs
+        struct fill { const ggml_tensor * w; uint32_t p; uint32_t pg; };          // weight, mirror page, page
+        bool refresh_due = false;
+        std::vector<std::pair<const ggml_tensor *, int32_t>> todo;                 // weight, expert: best first
+        size_t todo_next = 0;
+        std::vector<fill> copying;
+        uint64_t copying_value = 0;                                                // copy_sem value when copying is done
+        uint64_t copy_wait = 0;                                                    // copy_sem value for the next decode graph
+        std::vector<uint32_t> quarantine;
+        vk_queue * copy_queue = nullptr;
+        vk::CommandPool copy_pool;
+        std::deque<std::pair<vk::CommandBuffer, uint64_t>> copy_cmds;             // command buffer, copy_sem value when done
+        vk_semaphore copy_sem {};
+        vk::Fence bind_fence;
+        bool bind_pending = false;
+        float us_per_run = 30.0f;                                                  // bind cost while a graph runs
+        uint64_t stat_hits = 0, stat_picks = 0;
+        uint64_t stat_us = 0, stat_tokens = 0, stat_bind_us = 0, stat_runs = 0, stat_pages_in = 0;
+    } ec;
 
     std::vector<vk_context_ref> tensor_ctxs;
 
@@ -1409,6 +1513,12 @@ struct ggml_backend_vk_context {
     // QSA indexer gather+add+top_k fused into one radix-select
     bool fused_topk_qsa {};
     bool fused_hc_post_gate {};
+    // HC_POST_GATE then the RMS_NORM + MUL of its output: one workgroup per stream writes both
+    bool fused_hc_post_norm {};
+    // MUL_MAT then SCALE: the mat-vec applies the factor
+    bool fused_mm_scale {};
+    // UNARY SILU then MUL_MAT that reads it: the mat-vec reads the SILU input and applies SILU
+    bool fused_silu_mm {};
     rms_norm_mode fused_rms_norm_mode {RMS_NORM_COUNT};
 
     // for GGML_VK_PERF_LOGGER
@@ -1425,6 +1535,8 @@ struct ggml_backend_vk_context {
 struct ggml_backend_vk_buffer_context {
     vk_device_ref device;
     vk_buffer dev_buffer;
+    // sparse aliases of system memory expert weights for the hot expert cache: buffer, offset of the weight in it
+    std::unordered_map<const ggml_tensor *, std::pair<vk_buffer, size_t>> mirrors;
     std::string name;
 
     ggml_backend_vk_buffer_context(vk_device_ref device, vk_buffer&& dev_buffer, std::string& name) :

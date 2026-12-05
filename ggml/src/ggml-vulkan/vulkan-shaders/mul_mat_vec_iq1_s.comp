@@ -11,7 +11,10 @@ void calc_superblock(const uint a_offset, const uint b_offset, const uint ib32, 
                      const uint num_blocks_per_row, const uint first_row, const uint num_rows) {
     const uint y_idx_base = i * QUANT_K + 32 * ib32;
     [[unroll]] for (uint j = 0; j < NUM_COLS; ++j) {
-        const uint base_b_idx = (j * p.batch_stride_b + b_offset + y_idx_base) / 4;
+        if (!COL_LIVE(j)) {
+            continue;
+        }
+        const uint base_b_idx = (B_COL(j) + b_offset + y_idx_base) / 4;
         [[unroll]] for (uint l = 0; l < 4; ++l) {
             const vec4 b_val_0 = vec4(data_b_v4[base_b_idx + 2 * l]);
             const vec4 b_val_1 = vec4(data_b_v4[base_b_idx + 2 * l + 1]);
@@ -79,6 +82,11 @@ void compute_outputs(const uint32_t first_row, const uint32_t num_rows) {
 }
 
 void main() {
+#ifdef MUL_MAT_ID
+    if (!mmid_init()) {
+        return;
+    }
+#endif
     const uint first_row = NUM_ROWS * (gl_WorkGroupID.x + gl_NumWorkGroups.x * gl_WorkGroupID.z);
 
     init_iq_shmem(gl_WorkGroupSize);

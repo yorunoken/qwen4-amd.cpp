@@ -11,6 +11,34 @@ shared FLOAT_TYPE sccache[2][BLOCK_SIZE/16][16];
 FLOAT_TYPE temp[NUM_COLS][NUM_ROWS];
 uint csel = 0;
 
+// four B values, through SILU when a fused UNARY SILU feeds this mat-vec (the formula of the SILU op)
+vec4 load_b4(const uint i) {
+    const vec4 b = vec4(data_b_v4[i]);
+    return (p.fusion_flags & MAT_VEC_FUSION_FLAGS_SILU_B) != 0 ? b / (1.0f + exp(-b)) : b;
+}
+
+// the 16 weights of this thread in block ib, minus 32: offsets l0, 32 + l0, 64 + l0 and 96 + l0 of its half block
+void load_q6(const uint ib, const uint ql_offset, const uint qh_offset, out vec4 q0, out vec4 q1, out vec4 q2, out vec4 q3) {
+    const uint32_t ql0_u32 =  uint32_t(data_a_packed16[ib].ql[ql_offset / 2]) | (uint32_t(data_a_packed16[ib].ql[ql_offset / 2 + 1]) << 16);
+    const uint32_t ql32_u32 = uint32_t(data_a_packed16[ib].ql[ql_offset / 2 + 16]) | (uint32_t(data_a_packed16[ib].ql[ql_offset / 2 + 17]) << 16);
+
+    const uint32_t ql0_u32_lo4 = ql0_u32 & 0x0F0F0F0F;
+    const uint32_t ql0_u32_hi4 = (ql0_u32 >> 4) & 0x0F0F0F0F;
+    const uint32_t ql32_u32_lo4 = ql32_u32 & 0x0F0F0F0F;
+    const uint32_t ql32_u32_hi4 = (ql32_u32 >> 4) & 0x0F0F0F0F;
+
+    const uint32_t qh_u32 = uint32_t(data_a_packed16[ib].qh[qh_offset / 2]) | (uint32_t(data_a_packed16[ib].qh[qh_offset / 2 + 1]) << 16);
+    const uint32_t qh0_u32 = (qh_u32 & 0x03030303) << 4;
+    const uint32_t qh2_u32 = (qh_u32 & 0x0C0C0C0C) << 2;
+    const uint32_t qh4_u32 = (qh_u32 & 0x30303030);
+    const uint32_t qh6_u32 = (qh_u32 & 0xC0C0C0C0) >> 2;
+
+    q0 = vec4(unpack8(ql0_u32_lo4  | qh0_u32)) - 32;
+    q1 = vec4(unpack8(ql32_u32_lo4 | qh2_u32)) - 32;
+    q2 = vec4(unpack8(ql0_u32_hi4  | qh4_u32)) - 32;
+    q3 = vec4(unpack8(ql32_u32_hi4 | qh6_u32)) - 32;
+}
+
 void calc_superblock(const uint a_offset, const uint b_offset, const uint itid, const uint ix, const uint ql_offset, const uint qh_offset, const uint s_offset, const uint y_offset, const uint i, const uint num_blocks_per_row, const uint first_row, const uint num_rows, const bool all_threads) {
     const uint y_idx = i * QUANT_K + y_offset;
 
@@ -27,29 +55,8 @@ void calc_superblock(const uint a_offset, const uint b_offset, const uint itid, 
                 continue;
         }
 
-        const uint32_t ql0_u32 =  uint32_t(data_a_packed16[ib0 + i].ql[ql_offset / 2]) | (uint32_t(data_a_packed16[ib0 + i].ql[ql_offset / 2 + 1]) << 16);
-        const uint32_t ql32_u32 = uint32_t(data_a_packed16[ib0 + i].ql[ql_offset / 2 + 16]) | (uint32_t(data_a_packed16[ib0 + i].ql[ql_offset / 2 + 17]) << 16);
-
-        const uint32_t ql0_u32_lo4 = ql0_u32 & 0x0F0F0F0F;
-        const uint32_t ql0_u32_hi4 = (ql0_u32 >> 4) & 0x0F0F0F0F;
-        const uint32_t ql32_u32_lo4 = ql32_u32 & 0x0F0F0F0F;
-        const uint32_t ql32_u32_hi4 = (ql32_u32 >> 4) & 0x0F0F0F0F;
-
-        const uint32_t qh_u32 = uint32_t(data_a_packed16[ib0 + i].qh[qh_offset / 2]) | (uint32_t(data_a_packed16[ib0 + i].qh[qh_offset / 2 + 1]) << 16);
-        const uint32_t qh0_u32 = (qh_u32 & 0x03030303) << 4;
-        const uint32_t qh2_u32 = (qh_u32 & 0x0C0C0C0C) << 2;
-        const uint32_t qh4_u32 = (qh_u32 & 0x30303030);
-        const uint32_t qh6_u32 = (qh_u32 & 0xC0C0C0C0) >> 2;
-
-        const uint32_t q0_u32 = ql0_u32_lo4  | qh0_u32;
-        const uint32_t q1_u32 = ql32_u32_lo4 | qh2_u32;
-        const uint32_t q2_u32 = ql0_u32_hi4  | qh4_u32;
-        const uint32_t q3_u32 = ql32_u32_hi4 | qh6_u32;
-
-        const vec4 q0 = vec4(unpack8(q0_u32)) - 32;
-        const vec4 q1 = vec4(unpack8(q1_u32)) - 32;
-        const vec4 q2 = vec4(unpack8(q2_u32)) - 32;
-        const vec4 q3 = vec4(unpack8(q3_u32)) - 32;
+        vec4 q0, q1, q2, q3;
+        load_q6(ib0 + i, ql_offset, qh_offset, q0, q1, q2, q3);
 
         if (all_threads) {
             sccache[csel][ix][itid] = FLOAT_TYPE(data_a[ib0 + i].scales[itid]);
@@ -59,10 +66,13 @@ void calc_superblock(const uint a_offset, const uint b_offset, const uint itid, 
         const FLOAT_TYPE d = FLOAT_TYPE(data_a[ib0 + i].d);
 
         [[unroll]] for (uint j = 0; j < NUM_COLS; ++j) {
-            vec4 by0  = vec4(data_b_v4[(j*p.batch_stride_b + b_offset + y_idx) / 4     ]);
-            vec4 by32 = vec4(data_b_v4[(j*p.batch_stride_b + b_offset + y_idx) / 4 +  8]);
-            vec4 by64 = vec4(data_b_v4[(j*p.batch_stride_b + b_offset + y_idx) / 4 + 16]);
-            vec4 by96 = vec4(data_b_v4[(j*p.batch_stride_b + b_offset + y_idx) / 4 + 24]);
+            if (!COL_LIVE(j)) {
+                continue;
+            }
+            vec4 by0  = load_b4((B_COL(j) + b_offset + y_idx) / 4     );
+            vec4 by32 = load_b4((B_COL(j) + b_offset + y_idx) / 4 +  8);
+            vec4 by64 = load_b4((B_COL(j) + b_offset + y_idx) / 4 + 16);
+            vec4 by96 = load_b4((B_COL(j) + b_offset + y_idx) / 4 + 24);
 
             FLOAT_TYPE sum[4] = {0, 0, 0, 0};
             [[unroll]] for (uint l = 0; l < 4; ++l) {
@@ -76,11 +86,99 @@ void calc_superblock(const uint a_offset, const uint b_offset, const uint itid, 
     }
 }
 
+// Rows of nbr blocks, at most half the 16-thread groups: a group takes block ix % nbr of the rows t * R + ix / nbr,
+// so R = it_size / nbr rows run side by side and every thread works
+void compute_outputs_short_rows(const uint first_row, const uint num_rows, const uint nbr) {
+    uint a_offset, b_offset, d_offset;
+    get_offsets(a_offset, b_offset, d_offset);
+
+    const uint it_size = gl_WorkGroupSize.x/16;
+    const uint R = it_size / nbr;
+    const uint tid = gl_LocalInvocationID.x;
+    const uint itid = tid%16;
+    const uint ix = tid/16;
+    const uint blk = ix % nbr;
+    const uint r = ix / nbr;
+
+    const uint v_im = itid/8;
+    const uint v_in = itid - 8*v_im;
+    const uint l0 = 4 * v_in;
+    const uint is = v_in / 4;
+
+    const uint ql_offset = 64*v_im + l0;
+    const uint qh_offset = 32*v_im + l0;
+    const uint s_offset  =  8*v_im + is;
+    const uint y_idx = blk*QUANT_K + 128*v_im + l0;
+
+    [[unroll]] for (uint j = 0; j < NUM_COLS; ++j) {
+        [[unroll]] for (uint n = 0; n < NUM_ROWS; ++n) {
+            temp[j][n] = FLOAT_TYPE(0);
+        }
+    }
+
+    [[unroll]] for (uint t = 0; t < NUM_ROWS; ++t) {
+        if (t * R >= num_rows) {
+            break;
+        }
+        const uint row = t * R + r;
+        if (row >= num_rows) {
+            continue;
+        }
+        const uint ib = a_offset + (first_row + row)*nbr + blk;
+
+        vec4 q0, q1, q2, q3;
+        load_q6(ib, ql_offset, qh_offset, q0, q1, q2, q3);
+
+        const FLOAT_TYPE d   = FLOAT_TYPE(data_a[ib].d);
+        const FLOAT_TYPE sc0 = FLOAT_TYPE(data_a[ib].scales[s_offset]);
+        const FLOAT_TYPE sc2 = FLOAT_TYPE(data_a[ib].scales[s_offset + 2]);
+        const FLOAT_TYPE sc4 = FLOAT_TYPE(data_a[ib].scales[s_offset + 4]);
+        const FLOAT_TYPE sc6 = FLOAT_TYPE(data_a[ib].scales[s_offset + 6]);
+
+        [[unroll]] for (uint j = 0; j < NUM_COLS; ++j) {
+            if (!COL_LIVE(j)) {
+                continue;
+            }
+            vec4 by0  = load_b4((B_COL(j) + b_offset + y_idx) / 4     );
+            vec4 by32 = load_b4((B_COL(j) + b_offset + y_idx) / 4 +  8);
+            vec4 by64 = load_b4((B_COL(j) + b_offset + y_idx) / 4 + 16);
+            vec4 by96 = load_b4((B_COL(j) + b_offset + y_idx) / 4 + 24);
+
+            FLOAT_TYPE sum[4] = {0, 0, 0, 0};
+            [[unroll]] for (uint l = 0; l < 4; ++l) {
+                sum[0] = fma(FLOAT_TYPE(by0[l]), q0[l], sum[0]);
+                sum[1] = fma(FLOAT_TYPE(by32[l]), q1[l], sum[1]);
+                sum[2] = fma(FLOAT_TYPE(by64[l]), q2[l], sum[2]);
+                sum[3] = fma(FLOAT_TYPE(by96[l]), q3[l], sum[3]);
+            }
+            const FLOAT_TYPE v = fma(sum[0], sc0, fma(sum[1], sc2, fma(sum[2], sc4, sum[3] * sc6))) * d;
+            // reduce_result sums temp[j][n] over the workgroup: keep the row index constant
+            [[unroll]] for (uint n = 0; n < NUM_ROWS; ++n) {
+                if (n == row) {
+                    temp[j][n] += v;
+                }
+            }
+        }
+    }
+
+    reduce_result(temp, d_offset, first_row, num_rows, tid);
+}
+
 void compute_outputs(const uint first_row, const uint num_rows) {
     uint a_offset, b_offset, d_offset;
     get_offsets(a_offset, b_offset, d_offset);
 
     const uint num_blocks_per_row = p.ncols / QUANT_K;
+
+    const uint groups = gl_WorkGroupSize.x/16;
+    if (num_blocks_per_row == 1 && groups >= 2) {
+        compute_outputs_short_rows(first_row, num_rows, 1);
+        return;
+    }
+    if (num_blocks_per_row == 2 && groups >= 4 && groups % 2 == 0) {
+        compute_outputs_short_rows(first_row, num_rows, 2);
+        return;
+    }
 
     // 16 threads are used to process each block
     const uint it_size = gl_WorkGroupSize.x/16;
@@ -116,6 +214,11 @@ void compute_outputs(const uint first_row, const uint num_rows) {
 }
 
 void main() {
+#ifdef MUL_MAT_ID
+    if (!mmid_init()) {
+        return;
+    }
+#endif
     const uint first_row = NUM_ROWS * (gl_WorkGroupID.x + gl_NumWorkGroups.x * gl_WorkGroupID.z);
 
     // do NUM_ROWS at a time, unless there aren't enough remaining rows

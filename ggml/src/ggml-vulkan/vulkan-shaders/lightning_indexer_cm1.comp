@@ -1,0 +1,136 @@
+#version 450
+
+#extension GL_EXT_control_flow_attributes : require
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_memory_scope_semantics : require
+#extension GL_KHR_cooperative_matrix : require
+
+// One workgroup scores a tile of BT tokens against BK keys with subgroup matrices. Each of the
+// four subgroups owns a (BT / 2) x (BK / 2) quarter of the tile and loads its operands from the
+// f16 copies written by lightning_indexer_prep.comp. The queries come scaled by max(w, 0), so the
+// rectified product is w * relu(q.k). A head with a negative weight in the token tile takes a
+// second pass over the queries scaled by max(-w, 0), which is subtracted.
+#define HEAD_SIZE 128
+#define BT        64
+#define BK        64
+#define TM        16
+#define TR        (BT / 2 / TM)
+#define TC        (BK / 2 / TM)
+#define ROW4      (HEAD_SIZE / 4)
+
+// four subgroups
+layout(constant_id = 0) const uint WG_SIZE = 256;
+
+layout(local_size_x_id = 0, local_size_y = 1, local_size_z = 1) in;
+
+layout(binding = 0) readonly buffer KHBuf { f16vec4 kh[]; };
+layout(binding = 1) readonly buffer QHBuf { f16vec4 qh[]; };
+layout(binding = 2) readonly buffer NegBuf { uint neg_flags[]; };
+layout(binding = 3) readonly buffer MBuf { float16_t mask[]; };
+layout(binding = 4) writeonly buffer DstBuf { float dst[]; };
+
+layout(push_constant) uniform PushConstants {
+    uint n_kv;
+    uint n_heads;
+    uint n_tokens;
+    uint n_masks;
+    uint q_nb1;
+    uint q_nb2;
+    uint q_nb3;
+    uint k_nb2;
+    uint k_nb3;
+    uint w_nb1;
+    uint w_nb3;
+    uint m_nb1;
+    uint m_nb3;
+    uint d_nb1;
+    uint d_nb3;
+};
+
+// one output tile per subgroup on its way to dst
+shared float o_sh[4 * TM * TM];
+
+void main() {
+    const uint ik0 = gl_WorkGroupID.x * BK;
+    const uint t0  = gl_WorkGroupID.y * BT;
+    const uint s   = gl_WorkGroupID.z;
+    const uint sg  = gl_SubgroupID;
+    const uint r0  = (sg / 2) * (BT / 2);
+    const uint c0  = (sg % 2) * (BK / 2);
+
+    const uint n_streams = gl_NumWorkGroups.z;
+    const uint n_tiles_t = gl_NumWorkGroups.y;
+    const uint n_kv_pad  = gl_NumWorkGroups.x * BK;
+    const uint n_tok_pad = n_tiles_t * BT;
+    const uint q_half    = n_streams * n_tok_pad * n_heads * ROW4;
+
+    // element offsets of the first query row and the first key of this subgroup, in f16vec4
+    const uint q_row0 = (s * n_tok_pad + t0 + r0) * n_heads * ROW4;
+    const uint k_row0 = (s * n_kv_pad + ik0 + c0) * ROW4;
+
+    coopmat<float, gl_ScopeSubgroup, TM, TM, gl_MatrixUseAccumulator> score[TR * TC];
+    [[unroll]] for (uint i = 0; i < TR * TC; ++i) {
+        score[i] = coopmat<float, gl_ScopeSubgroup, TM, TM, gl_MatrixUseAccumulator>(0.0);
+    }
+
+    for (uint h = 0; h < n_heads; ++h) {
+        const bool neg = neg_flags[(s * n_heads + h) * n_tiles_t + gl_WorkGroupID.y] != 0;
+
+        for (uint pass = 0; pass < 2; ++pass) {
+            if (pass == 1 && !neg) {
+                break;
+            }
+            const float sign = pass == 0 ? 1.0 : -1.0;
+            const uint q_base = pass * q_half + q_row0 + h * ROW4;
+
+            coopmat<float, gl_ScopeSubgroup, TM, TM, gl_MatrixUseAccumulator> qk[TR * TC];
+            [[unroll]] for (uint i = 0; i < TR * TC; ++i) {
+                qk[i] = coopmat<float, gl_ScopeSubgroup, TM, TM, gl_MatrixUseAccumulator>(0.0);
+            }
+
+            [[unroll]] for (uint d = 0; d < HEAD_SIZE / TM; ++d) {
+                coopmat<float16_t, gl_ScopeSubgroup, TM, TM, gl_MatrixUseA> qm[TR];
+                coopmat<float16_t, gl_ScopeSubgroup, TM, TM, gl_MatrixUseB> km[TC];
+
+                [[unroll]] for (uint i = 0; i < TR; ++i) {
+                    coopMatLoad(qm[i], qh, q_base + i * TM * n_heads * ROW4 + d * (TM / 4), n_heads * ROW4, gl_CooperativeMatrixLayoutRowMajor);
+                }
+                [[unroll]] for (uint j = 0; j < TC; ++j) {
+                    coopMatLoad(km[j], kh, k_row0 + j * TM * ROW4 + d * (TM / 4), ROW4, gl_CooperativeMatrixLayoutColumnMajor);
+                }
+                [[unroll]] for (uint i = 0; i < TR; ++i) {
+                    [[unroll]] for (uint j = 0; j < TC; ++j) {
+                        qk[i * TC + j] = coopMatMulAdd(qm[i], km[j], qk[i * TC + j]);
+                    }
+                }
+            }
+
+            [[unroll]] for (uint i = 0; i < TR * TC; ++i) {
+                [[unroll]] for (uint e = 0; e < qk[i].length(); ++e) {
+                    score[i][e] += sign * max(qk[i][e], 0.0);
+                }
+            }
+        }
+    }
+
+    // add the mask and write the tiles in bounds, one subgroup tile at a time
+    [[unroll]] for (uint i = 0; i < TR; ++i) {
+        [[unroll]] for (uint j = 0; j < TC; ++j) {
+            coopMatStore(score[i * TC + j], o_sh, sg * TM * TM, TM, gl_CooperativeMatrixLayoutRowMajor);
+            subgroupBarrier();
+
+            for (uint e = gl_SubgroupInvocationID; e < TM * TM; e += gl_SubgroupSize) {
+                const uint t  = t0 + r0 + i * TM + e / TM;
+                const uint ik = ik0 + c0 + j * TM + e % TM;
+                if (t < n_tokens && ik < n_kv) {
+                    const uint mask_offset = ik + t * m_nb1 + (s % n_masks) * m_nb3;
+                    dst[ik + t * d_nb1 + s * d_nb3] = o_sh[sg * TM * TM + e] + float(mask[mask_offset]);
+                }
+            }
+
+            subgroupBarrier();
+        }
+    }
+}

@@ -1,0 +1,72 @@
+#version 450
+
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_memory_scope_semantics : require
+#extension GL_KHR_cooperative_matrix : require
+
+layout(local_size_x_id = 0) in;
+
+layout(binding = 0) readonly buffer Q { float q[]; };
+layout(binding = 1) readonly buffer K { vec4 k[]; };
+layout(binding = 2) readonly buffer W { float weights[]; };
+layout(binding = 3) readonly buffer M { float16_t mask[]; };
+layout(binding = 4) writeonly buffer D { float dst[]; };
+
+layout(push_constant) uniform Params {
+    uint n_kv, n_heads, n_tokens, n_masks;
+    uint q_nb1, q_nb2, q_nb3, k_nb2, k_nb3;
+    uint w_nb1, w_nb3, m_nb1, m_nb3, d_nb1, d_nb3;
+};
+
+// Each subgroup scores 16 keys. The first four matrix rows hold the four query heads.
+shared f16vec4 q_tile[16 * 32];
+shared f16vec4 k_tile[64 * 32];
+shared float scores[4 * 16 * 16];
+
+void main() {
+    const uint tid = gl_LocalInvocationIndex;
+    const uint sg = gl_SubgroupID;
+    const uint s = gl_WorkGroupID.z;
+    const uint first = gl_WorkGroupID.x * 64;
+
+    for (uint i = tid; i < 16 * 32; i += gl_WorkGroupSize.x) {
+        const uint h = i / 32;
+        vec4 v = vec4(0.0);
+        if (h < 4) {
+            const uint j = s * q_nb3 + h * q_nb1 + (i % 32) * 4;
+            v = abs(weights[s * w_nb3 + h]) * vec4(q[j], q[j + 1], q[j + 2], q[j + 3]);
+        }
+        q_tile[i] = f16vec4(v);
+    }
+    for (uint i = tid; i < 64 * 32; i += gl_WorkGroupSize.x) {
+        const uint key = first + i / 32;
+        k_tile[i] = key < n_kv ? f16vec4(k[s * (k_nb3 / 16) + key * (k_nb2 / 16) + i % 32]) : f16vec4(0.0);
+    }
+    barrier();
+
+    coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> dots =
+            coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>(0.0);
+    for (uint d = 0; d < 32; d += 4) {
+        coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA> qm;
+        coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB> km;
+        coopMatLoad(qm, q_tile, d, 32, gl_CooperativeMatrixLayoutRowMajor);
+        coopMatLoad(km, k_tile, sg * 16 * 32 + d, 32, gl_CooperativeMatrixLayoutColumnMajor);
+        dots = coopMatMulAdd(qm, km, dots);
+    }
+    coopMatStore(dots, scores, sg * 16 * 16, 16, gl_CooperativeMatrixLayoutRowMajor);
+    subgroupBarrier();
+
+    for (uint col = gl_SubgroupInvocationID; col < 16; col += gl_SubgroupSize) {
+        const uint key = first + sg * 16 + col;
+        if (key < n_kv) {
+            float sum = 0.0;
+            for (uint h = 0; h < 4; ++h) {
+                const float v = max(scores[sg * 16 * 16 + h * 16 + col], 0.0);
+                sum += weights[s * w_nb3 + h] < 0.0 ? -v : v;
+            }
+            dst[s * d_nb3 + key] = sum + float(mask[(s % n_masks) * m_nb3 + key]);
+        }
+    }
+}

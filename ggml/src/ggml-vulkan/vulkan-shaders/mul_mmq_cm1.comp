@@ -40,6 +40,7 @@ layout (binding = 2) writeonly buffer D {D_TYPE data_d[];};
 #ifdef MUL_MAT_ID
 layout (binding = 3) readonly buffer IDS {int data_ids[];};
 layout (binding = 4) readonly buffer RowMap {uint data_row_map[];};
+layout (binding = 5) readonly buffer Scale {float data_scale[];};
 #endif
 
 layout (push_constant) uniform parameter
@@ -62,6 +63,7 @@ layout (push_constant) uniform parameter
     uint ne11;
     uint n_experts;
     uint row_ids_offset;
+    uint fuse_scale;
 #else
     uint base_work_group_z;
     uint num_batches;
@@ -72,6 +74,13 @@ layout (push_constant) uniform parameter
     uint broadcast3;
 #endif
 } p;
+
+#ifdef MUL_MAT_ID
+// fused MUL: the router weight of the (slot, token) row, else 1
+float mmid_scale(const u16vec2 row_idx) {
+    return p.fuse_scale != 0 ? data_scale[row_idx.x + row_idx.y * p.nei0] : 1.0;
+}
+#endif
 
 layout (constant_id = 0) const uint BLOCK_SIZE = 256;
 layout (constant_id = 1) const uint BM = 128;
@@ -116,7 +125,7 @@ shared float buf_b_s[BN * BK_STEP];
 shared int8_t cm1_kvalues[16];
 #endif
 
-#if defined(DATA_A_QUANT_K) || defined(DATA_A_IQ4_XS) || defined(DATA_A_NVFP4)
+#if defined(DATA_A_QUANT_K) || defined(DATA_A_IQ4_XS) || defined(DATA_A_NVFP4) || defined(DATA_A_IQ3_XXS) || defined(DATA_A_IQ3_S)
 #define LOAD_VEC_A 8
 #else
 #define LOAD_VEC_A (4 * QUANT_R)
@@ -181,6 +190,8 @@ void main() {
     }
 #endif
     barrier();
+#elif defined(DATA_A_IQ3_XXS) || defined(DATA_A_IQ3_S)
+    init_iq_shmem(gl_WorkGroupSize);
 #endif
 
     const uint blocks_m = (p.M + BM - 1) / BM;
@@ -468,7 +479,7 @@ void main() {
 
                 const u16vec2 row_idx = row_ids[col_i - ic * BN];
                 const uint store_offset = row_idx.y * p.batch_stride_d + row_idx.x * p.stride_d + row_g;
-                data_d[store_offset] = D_TYPE(sums[tile_idx * CM_ELEMS + e]);
+                data_d[store_offset] = D_TYPE(float(sums[tile_idx * CM_ELEMS + e]) * mmid_scale(row_idx));
             }
         }
     }

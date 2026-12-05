@@ -9,6 +9,10 @@
 #define MAT_VEC_FUSION_FLAGS_WEIGHT_SCALE 0x10
 #define MAT_VEC_FUSION_FLAGS_WEIGHT_SCALE_VEC 0x20
 #define MAT_VEC_FUSION_FLAGS_WEIGHT_SCALE_2D 0x40
+// a fused SCALE without bias: the result times p.scale_out (not for MUL_MAT_ID)
+#define MAT_VEC_FUSION_FLAGS_SCALE_OUT 0x80
+// a fused UNARY SILU before the mat-vec: B goes through SILU as it loads (q6_K only)
+#define MAT_VEC_FUSION_FLAGS_SILU_B 0x100
 
 layout (binding = 0) readonly buffer A {A_TYPE data_a[];};
 #if defined(A_TYPEV4)

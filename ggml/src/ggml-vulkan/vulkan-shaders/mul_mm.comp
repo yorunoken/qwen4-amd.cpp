@@ -131,6 +131,7 @@ layout (binding = 3) writeonly buffer S {D_TYPE data_s[];};
 #ifdef MUL_MAT_ID
 layout (binding = 3) readonly buffer IDS {int data_ids[];};
 layout (binding = 4) readonly buffer RowMap {uint data_row_map[];};
+layout (binding = 5) readonly buffer Scale {float data_scale[];};
 #endif
 
 layout (push_constant) uniform parameter
@@ -153,6 +154,7 @@ layout (push_constant) uniform parameter
     uint ne11;
     uint n_experts;
     uint row_ids_offset;
+    uint fuse_scale;
 #else
     uint base_work_group_z;
     uint num_batches;
@@ -175,6 +177,13 @@ layout (push_constant) uniform parameter
     uint div_Ls1;
 #endif
 } p;
+
+#ifdef MUL_MAT_ID
+// fused MUL: the router weight of the (slot, token) row, else 1
+float mmid_scale(const u16vec2 row_idx) {
+    return p.fuse_scale != 0 ? data_scale[row_idx.x + row_idx.y * p.nei0] : 1.0;
+}
+#endif
 
 layout (constant_id = 0) const uint BLOCK_SIZE = 64;
 layout (constant_id = 1) const uint BM = 64;
@@ -525,7 +534,7 @@ void main() {
                 const u16vec2 row_idx = row_ids[row_i - ic * BN];
 
                 if (dr + cm_row * TM + store_r < p.M) {
-                    data_d[row_idx.y * p.batch_stride_d + row_idx.x * p.stride_d + dr + cm_row * TM + store_r] = D_TYPE(coopmat_stage[warp_i * TM * TN + (col + store_c) * TM + store_r]);
+                    data_d[row_idx.y * p.batch_stride_d + row_idx.x * p.stride_d + dr + cm_row * TM + store_r] = D_TYPE(float(coopmat_stage[warp_i * TM * TN + (col + store_c) * TM + store_r]) * mmid_scale(row_idx));
                 }
             }
             barrier();
@@ -586,15 +595,16 @@ void main() {
                 if (row_i >= _ne1) break;
 
                 const u16vec2 row_idx = row_ids[row_i - ic * BN];
+                const float row_scale = mmid_scale(row_idx);
 #endif // MUL_MAT_ID
                 [[unroll]] for (uint cr = 0; cr < TM / 2; cr++) {
                     const uint sums_idx = (wsic * TN + cc) * WMITER * (TM / 2) + wsir * (TM / 2) + cr;
 #ifdef MUL_MAT_ID
                     if (dr_warp + 2 * cr < p.M) {
-                        data_d[row_idx.y * p.batch_stride_d + row_idx.x * p.stride_d + dr_warp + 2 * cr] = D_TYPE(sums[sums_idx].x);
+                        data_d[row_idx.y * p.batch_stride_d + row_idx.x * p.stride_d + dr_warp + 2 * cr] = D_TYPE(float(sums[sums_idx].x) * row_scale);
                     }
                     if (dr_warp + 2 * cr + 1 < p.M) {
-                        data_d[row_idx.y * p.batch_stride_d + row_idx.x * p.stride_d + dr_warp + 2 * cr + 1] = D_TYPE(sums[sums_idx].y);
+                        data_d[row_idx.y * p.batch_stride_d + row_idx.x * p.stride_d + dr_warp + 2 * cr + 1] = D_TYPE(float(sums[sums_idx].y) * row_scale);
                     }
 #else
                     if (stream_k) {

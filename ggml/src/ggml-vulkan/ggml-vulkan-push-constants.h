@@ -71,6 +71,7 @@ struct vk_mat_vec_push_constants {
     uint32_t ne12;
     uint32_t broadcast2;
     uint32_t broadcast3;
+    float scale_out;
 };
 
 struct vk_mat_vec_p021_push_constants {
@@ -106,6 +107,7 @@ struct vk_mat_mat_id_push_constants {
     uint32_t nei0; uint32_t nei1; uint32_t nbi1; uint32_t ne11;
     uint32_t n_experts;
     uint32_t row_ids_offset;
+    uint32_t fuse_scale; // multiply each (slot, token) row by its router weight (fused MUL)
 };
 
 struct vk_mat_vec_id_push_constants {
@@ -263,6 +265,30 @@ struct vk_op_dsv4_hc_post_push_constants {
     uint32_t gate;
     float    gate_scale_in;
     float    gate_scale_out;
+};
+
+struct vk_op_dsv4_hc_post_norm_push_constants {
+    uint32_t n_embd;
+    uint32_t n_tokens;
+
+    uint32_t nbx0; uint32_t nbx1;
+    uint32_t nbr0; uint32_t nbr1; uint32_t nbr2;
+    uint32_t nbp0; uint32_t nbp1;
+    uint32_t nbw0; uint32_t nbw1;
+    uint32_t nbd0; uint32_t nbd1; uint32_t nbd2;
+    uint32_t nbn0; uint32_t nbn1; uint32_t nbn2;
+
+    uint32_t x_offset;
+    uint32_t r_offset;
+    uint32_t p_offset;
+    uint32_t w_offset;
+    uint32_t d_offset;
+    uint32_t n_offset;
+
+    uint32_t gate;
+    float    gate_scale_in;
+    float    gate_scale_out;
+    float    eps;
 };
 
 struct vk_op_top_k_mask_push_constants {
