@@ -9731,7 +9731,13 @@ void ggml_vk_flash_attn(ggml_backend_vk_context * ctx, vk_context& subctx, const
     const uint32_t cm2_min_reuse = KV >= 8192 ? 4096 : 8192;
     // Query reuse must cover the conversion and synchronization cost.
     const bool cm2_dequant_kv = KV >= 4096 && neq1 >= cm2_min_queries && (uint64_t) neq1 * qk_ratio >= cm2_min_reuse;
-    const bool use_dequant_kv = ((k_quant && v_quant) || kv_raw_strided) && neq1 >= 64 &&
+    // A sparse mask (the n_kv_max hint of a top-k selection) lets mask_opt skip most KV blocks. The dequant converts all
+    // of K/V regardless, into a scratch that grows with the context (2 KiB per cell for q8_0 at head size 256).
+    // GGML_VK_FA_SPARSE_DEQUANT_KV=0 reads the quantized cache directly there.
+    static const bool sparse_dequant_kv = [] { const char * e = getenv("GGML_VK_FA_SPARSE_DEQUANT_KV"); return !e || atoi(e) != 0; }();
+    const bool sparse_mask_hint = mask && !kv_rows && ggml_get_op_params_i32(dst, 4) > 0;
+    const bool use_dequant_kv = (sparse_dequant_kv || !sparse_mask_hint) &&
+                                ((k_quant && v_quant) || kv_raw_strided) && neq1 >= 64 &&
                                 is_dense_kv_cache(k) && is_dense_kv_cache(v) &&
                                 k_nel <= UINT32_MAX && v_nel <= UINT32_MAX &&
                                 k_sz <= ctx->device->properties.limits.maxStorageBufferRange &&
