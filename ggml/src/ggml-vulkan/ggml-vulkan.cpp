@@ -12340,7 +12340,7 @@ void ggml_vk_lightning_indexer(ggml_backend_vk_context * ctx, vk_context& subctx
     const uint32_t n_tiles_kv = CEIL_DIV(n_kv, 64);
     const uint32_t n_tiles_t  = CEIL_DIV(n_tokens, use_cm1 ? 64 : 8);
 
-    // q, w and dst are f32 and m is f16, so their strides are passed in elements;
+    // q, w and dst are f32 and m is f16 or i32, so their strides are passed in elements;
     // k may be quantized, so its strides stay in bytes
     const uint32_t q_nb1 = q->nb[1] / sizeof(float);
     const uint32_t q_nb2 = q->nb[2] / sizeof(float);
@@ -12349,8 +12349,8 @@ void ggml_vk_lightning_indexer(ggml_backend_vk_context * ctx, vk_context& subctx
     const uint32_t k_nb3 = k->nb[3];
     const uint32_t w_nb1 = w->nb[1] / sizeof(float);
     const uint32_t w_nb3 = w->nb[3] / sizeof(float);
-    const uint32_t m_nb1 = m->nb[1] / sizeof(ggml_fp16_t);
-    const uint32_t m_nb3 = m->nb[3] / sizeof(ggml_fp16_t);
+    const uint32_t m_nb1 = m->nb[1] / ggml_type_size(m->type);
+    const uint32_t m_nb3 = m->nb[3] / ggml_type_size(m->type);
     const uint32_t d_nb1 = dst->nb[1] / sizeof(float);
     const uint32_t d_nb3 = dst->nb[3] / sizeof(float);
 
@@ -12361,6 +12361,7 @@ void ggml_vk_lightning_indexer(ggml_backend_vk_context * ctx, vk_context& subctx
         w_nb1, w_nb3,
         m_nb1, m_nb3,
         d_nb1, d_nb3,
+        m->type == GGML_TYPE_I32,
     };
 
     vk_pipeline & decode = ctx->device->pipeline_lightning_indexer_decode;

@@ -2516,6 +2516,8 @@ extern "C" {
     // k:       [n_embd_idx, 1,          n_kv,    ne3 ]
     // weights: [n_head_idx, n_batch,    1,       ne3 ] !! prescaled !!
     // mask:    [n_kv,       n_batch,    1,       ne33] !! f16 !!
+    //      or  [2,          n_batch,    1,       ne33] !! i32 !! the visible keys [mask[0], mask[1]) of each row,
+    //          the other keys score -inf: a compact mask for a contiguous visible range
     // res:     [n_kv,       n_batch,    1,       ne3 ]
     //
     // broadcast:

@@ -825,6 +825,7 @@ struct vk_op_lightning_indexer_push_constants {
     uint32_t m_nb3;
     uint32_t d_nb1;
     uint32_t d_nb3;
+    uint32_t mask_range; // i32 mask: a visible key range per token, see lightning_indexer_mask.glsl
 };
 
 static_assert(sizeof(vk_op_lightning_indexer_push_constants) <= 128);

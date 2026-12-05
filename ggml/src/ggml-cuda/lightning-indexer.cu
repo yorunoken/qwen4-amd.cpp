@@ -724,6 +724,11 @@ bool ggml_cuda_lightning_indexer_supported(int device, const ggml_tensor * dst) 
         return false;
     }
 
+    // the i32 range mask is not implemented here
+    if (m->type != GGML_TYPE_F16) {
+        return false;
+    }
+
     if (neq1 != 64 && neq1 != 32 && neq1 != 16 && neq1 != 4) {
         return false;
     }

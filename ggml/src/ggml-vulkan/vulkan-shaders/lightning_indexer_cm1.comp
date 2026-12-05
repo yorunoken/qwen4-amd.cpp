@@ -47,7 +47,10 @@ layout(push_constant) uniform PushConstants {
     uint m_nb3;
     uint d_nb1;
     uint d_nb3;
+    uint mask_range;
 };
+
+#include "lightning_indexer_mask.glsl"
 
 // one output tile per subgroup on its way to dst
 shared float o_sh[4 * TM * TM];
@@ -125,8 +128,7 @@ void main() {
                 const uint t  = t0 + r0 + i * TM + e / TM;
                 const uint ik = ik0 + c0 + j * TM + e % TM;
                 if (t < n_tokens && ik < n_kv) {
-                    const uint mask_offset = ik + t * m_nb1 + (s % n_masks) * m_nb3;
-                    dst[ik + t * d_nb1 + s * d_nb3] = o_sh[sg * TM * TM + e] + float(mask[mask_offset]);
+                    dst[ik + t * d_nb1 + s * d_nb3] = o_sh[sg * TM * TM + e] + li_mask(ik, t, s);
                 }
             }
 

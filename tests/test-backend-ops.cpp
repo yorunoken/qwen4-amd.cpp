@@ -11526,9 +11526,10 @@ struct test_lightning_indexer : public test_case {
     const int64_t nm; // ne[3] of mask
 
     const ggml_type type_K;
+    const bool range; // i32 mask: a visible key range [lo, hi) per row
 
     std::string vars() override {
-        return VARS_TO_STR7(hsk, nh, kv, nb, ns, nm, type_K);
+        return VARS_TO_STR8(hsk, nh, kv, nb, ns, nm, type_K, range);
     }
 
     double max_nmse_err() override {
@@ -11540,8 +11541,8 @@ struct test_lightning_indexer : public test_case {
         return ((2 * hsk + 2) * nh + 1) * kv * nb * ns;
     }
 
-    test_lightning_indexer(int64_t hsk = 128, int64_t nh = 64, int64_t kv = 256, int64_t nb = 128, int64_t ns = 1, int64_t nm = 1, ggml_type type_K = GGML_TYPE_F16)
-        : hsk(hsk), nh(nh), kv(kv), nb(nb), ns(ns), nm(nm), type_K(type_K) {}
+    test_lightning_indexer(int64_t hsk = 128, int64_t nh = 64, int64_t kv = 256, int64_t nb = 128, int64_t ns = 1, int64_t nm = 1, ggml_type type_K = GGML_TYPE_F16, bool range = false)
+        : hsk(hsk), nh(nh), kv(kv), nb(nb), ns(ns), nm(nm), type_K(type_K), range(range) {}
 
     ggml_tensor * build_graph(ggml_context * ctx) override {
         ggml_tensor * q = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, hsk, nh, nb, ns);
@@ -11556,8 +11557,11 @@ struct test_lightning_indexer : public test_case {
         ggml_set_param(w);
         ggml_set_name(w, "w");
 
-        ggml_tensor * m = ggml_new_tensor_4d(ctx, GGML_TYPE_F16, kv, nb, 1, nm);
-        ggml_set_param(m);
+        ggml_tensor * m = range ? ggml_new_tensor_4d(ctx, GGML_TYPE_I32, 2, nb, 1, nm)
+                                : ggml_new_tensor_4d(ctx, GGML_TYPE_F16, kv, nb, 1, nm);
+        if (!range) {
+            ggml_set_param(m);
+        }
         ggml_set_name(m, "m");
 
         ggml_tensor * out = ggml_lightning_indexer(ctx, q, k, w, m);
@@ -11568,7 +11572,24 @@ struct test_lightning_indexer : public test_case {
 
     void initialize_tensors(ggml_context * ctx) override {
         for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != NULL; t = ggml_get_next_tensor(ctx, t)) {
-            if (strcmp(t->name, "m") == 0) {
+            if (strcmp(t->name, "m") == 0 && range) {
+                // growing causal prefixes, plus empty, full and offset ranges
+                std::mt19937 rng(1234);
+                std::vector<int32_t> r(2 * ggml_nrows(t));
+                for (size_t i = 0; i < r.size() / 2; ++i) {
+                    const int32_t row = (int32_t) (i % nb);
+                    int32_t lo = 0, hi = (int32_t) std::min<int64_t>(kv, (row + 1) * kv / nb);
+                    switch (rng() % 6) {
+                        case 0: hi = 0; break;
+                        case 1: hi = (int32_t) kv; break;
+                        case 2: lo = (int32_t) (rng() % (kv + 1)); hi = lo + (int32_t) (rng() % (kv - lo + 1)); break;
+                        default: break;
+                    }
+                    r[2 * i] = lo;
+                    r[2 * i + 1] = hi;
+                }
+                ggml_backend_tensor_set(t, r.data(), 0, ggml_nbytes(t));
+            } else if (strcmp(t->name, "m") == 0) {
                 init_tensor_kq_mask(t);
             } else {
                 init_tensor_uniform(t);
@@ -16132,6 +16153,14 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
             test_cases.emplace_back(new test_lightning_indexer(128, 64, kv, 32, 4, 1, type_K));
         }
     }
+
+    // i32 range masks: the scalar, the subgroup matrix (many tokens) and the single-token deep paths
+    for (auto [kv, bs] : { std::pair{65, 7}, std::pair{1088, 512}, std::pair{4161, 77}, std::pair{8257, 1}, std::pair{16449, 1} }) {
+        for (auto [ns, nm] : { std::pair{1, 1}, std::pair{2, 1}, std::pair{2, 2} }) {
+            test_cases.emplace_back(new test_lightning_indexer(128, 4, kv, bs, ns, nm, GGML_TYPE_F32, true));
+        }
+    }
+    test_cases.emplace_back(new test_lightning_indexer(128, 64, 256, 32, 4, 1, GGML_TYPE_Q8_0, true));
 
     return test_cases;
 }
